@@ -3,14 +3,14 @@ Streamlit app and the static HTML report render the same way."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
-from .config import THRESHOLDS as T
+from .config import EVENT_DATE, THRESHOLDS as T
 from .loader import Dataset
 
 BAD, GOOD, WARN, BLUE, GREY = "#c8463d", "#2f8f5b", "#d08a1e", "#2f5d9e", "#8a8f98"
@@ -66,140 +66,300 @@ def _today(dsets) -> pd.Timestamp:
     return min(max(stamps), real_now + pd.Timedelta(days=1)) if stamps else real_now
 
 
-# =========================================================== 1. ORDERS / SALES
-def build_orders(d: dict[str, Dataset], today) -> Section:
-    s = Section("orders", "Orders & Dispatch", "Order_List – what customers want vs what got packed")
-    o = d["orders"].df.copy()
-    if o.empty:
-        s.insights.append(Insight("warn", "Orders", "Order_List is empty or could not be read."))
-        return s
-    o["kg"] = o["qty_kg"] if "qty_kg" in o else o.get("order_qty")
-    if "order_qty" in o and "unit" in o:
-        o["kg"] = o["kg"].fillna(o.loc[o["unit"].str.lower().eq("kg"), "order_qty"])
-    o["packed_kg"] = o.get("packed_kg", pd.Series(np.nan, index=o.index))
-    o["po_key"] = o.get("party", "").astype(str) + "#" + o.get("po_number", "").astype(str)
-    o["fill"] = (o["packed_kg"].fillna(0) / o["kg"]).clip(upper=1.0)
-    o["is_packed"] = o["fill"] >= 0.95
-    o["overdue"] = (~o["is_packed"]) & (o.get("dispatch_date") < today)
+# =========================================================== shared helpers
+CLOSED_WORDS = r"cancel|reject|close|dispatch|deliver|complete|done"
 
+
+def order_lines(o: pd.DataFrame, today) -> pd.DataFrame:
+    """Add kg, packed, open/overdue flags to Order_List rows."""
+    o = o.copy()
+    o["kg"] = o["qty_kg"]
+    kg_unit = o["unit"].astype("string").str.lower().str.strip().eq("kg").fillna(False)
+    o["kg"] = o["kg"].fillna(o["order_qty"].where(kg_unit))
+    o["po_key"] = o["party"].astype(str) + "#" + o["po_number"].astype(str)
+    o["fill"] = (o["packed_kg"].fillna(0) / o["kg"]).clip(upper=1.0)
+    closed = o["review_status"].astype("string").str.lower().str.contains(CLOSED_WORDS, na=False)
+    o["is_packed"] = (o["fill"] >= 0.95) | closed
+    o["overdue"] = (~o["is_packed"]) & (o["dispatch_date"] < today)
+    o["size"] = o["item_name"].astype("string").str.split("_").str[0]
+    return o
+
+
+def _pct(a, b):
+    return (a / b - 1) * 100 if b else np.nan
+
+
+def _delta(a, b):
+    v = _pct(a, b)
+    return "" if np.isnan(v) else f"{v:+.0f}% vs previous period"
+
+
+# =========================================================== 1. ORDERS / DISPATCH
+def build_orders(c) -> Section:
+    d, today = c.d, c.today
+    s = Section("orders", "Orders & Dispatch", "Order_List – what customers ordered vs what got packed and dispatched")
+    o = d["orders"].df
+    if o.empty:
+        s.insights.append(Insight("warn", "Orders", "No orders in the selected period (or Order_List could not be read)."))
+        return s
+    o = order_lines(o, today)
     total_kg, packed = o["kg"].sum(), o["packed_kg"].fillna(0).sum()
     fill_rate = packed / total_kg * 100 if total_kg else np.nan
     n_over = int(o["overdue"].sum())
     s.kpis = [("Purchase orders", fmt(o["po_key"].nunique()), f"{len(o):,} order lines"),
               ("Ordered", fmt(total_kg / 1000, 1, " t"), "total tonnes"),
               ("Packed", fmt(packed / 1000, 1, " t"), f"{fmt(fill_rate,1)}% of ordered kg"),
-              ("Overdue lines", fmt(n_over), "dispatch date passed, not packed"),
-              ("Customers", fmt(o["party"].nunique() if "party" in o else np.nan), "")]
+              ("Open lines", fmt((~o["is_packed"]).sum()), f"{o.loc[~o['is_packed'],'kg'].sum()/1000:,.1f} t pending"),
+              ("Overdue lines", fmt(n_over), "dispatch date passed, not packed")]
 
-    if "po_date" in o:
-        w = o.groupby(pd.Grouper(key="po_date", freq="W-MON")).agg(ordered=("kg", "sum"),
-                                                                    packed=("packed_kg", "sum")).reset_index()
+    w = o.groupby(pd.Grouper(key="po_date", freq="W-MON")).agg(ordered=("kg", "sum"), packed=("packed_kg", "sum")).reset_index()
+    if len(w):
         f = go.Figure([go.Bar(x=w["po_date"], y=w["ordered"], name="Ordered kg", marker_color=BLUE),
                        go.Bar(x=w["po_date"], y=w["packed"], name="Packed kg", marker_color=GOOD)])
         s.figures.append(("Weekly ordered vs packed (kg)", _fig(f.update_layout(barmode="group"))))
-    if "party" in o:
-        p = o.groupby("party").agg(kg=("kg", "sum"), packed=("packed_kg", "sum")).sort_values("kg").tail(12)
+    p = o.groupby("party").agg(kg=("kg", "sum"), packed=("packed_kg", "sum")).sort_values("kg").tail(12)
+    if len(p):
         f = go.Figure([go.Bar(y=p.index, x=p["kg"], orientation="h", name="Ordered", marker_color=BLUE),
                        go.Bar(y=p.index, x=p["packed"], orientation="h", name="Packed", marker_color=GOOD)])
-        s.figures.append(("Top customers – ordered vs packed kg", _fig(f.update_layout(barmode="overlay"), 380)))
-        share = p["kg"].max() / total_kg * 100 if total_kg else 0
-        if share > T["customer_concentration"]:
-            s.insights.append(Insight("warn", "Sales", f"Customer concentration risk: {p['kg'].idxmax()} "
-                                      f"is {share:.0f}% of all ordered kg.", 2))
-    if "item_name" in o:
-        it = o.groupby("item_name")["kg"].sum().sort_values().tail(15)
-        s.figures.append(("Most-ordered items (kg)", _fig(px.bar(x=it.values, y=it.index, orientation="h",
-                                                                 labels={"x": "kg", "y": ""}), 420)))
-    if "thickness" in o:
-        th = o.groupby(o["thickness"].astype(str))["kg"].sum().reset_index()
-        s.figures.append(("Demand by thickness", _fig(px.pie(th, names="thickness", values="kg", hole=.5))))
+        s.figures.append(("Customers – ordered vs packed kg", _fig(f.update_layout(barmode="overlay"), 380)))
+    od_party = o[o["overdue"]].groupby("party")["kg"].sum().sort_values().tail(12)
+    if len(od_party):
+        s.figures.append(("Overdue kg by customer", _fig(go.Figure(go.Bar(y=od_party.index, x=od_party.values,
+                                                                          orientation="h", marker_color=BAD)), 340)))
 
-    # orders at risk: open lines whose item has no finished stock
-    fg = d["finished_goods"].df
-    if _has(fg, "code", "current_stock") and "item_code" in o:
-        open_ = o[~o["is_packed"]].copy()
-        open_ = open_.merge(fg[["code", "current_stock"]], left_on="item_code", right_on="code", how="left")
+    fg = c.full["finished_goods"].df
+    if not fg.empty:
+        open_ = o[~o["is_packed"]].merge(fg[["code", "current_stock"]], left_on="item_code", right_on="code", how="left")
         need = open_.groupby("item_code").agg(item=("item_name", "first"), open_kg=("kg", "sum"),
                                               stock=("current_stock", "first")).reset_index()
         need["shortfall_kg"] = (need["open_kg"] - need["stock"].fillna(0)).clip(lower=0)
         short = need[need["shortfall_kg"] > 0].sort_values("shortfall_kg", ascending=False)
         if len(short):
-            s.tables.append(("Open orders not covered by finished stock (plan production for these)",
-                             short.head(30).round(0)))
-            s.insights.append(Insight("bad", "Planning", f"{len(short)} ordered items have less finished "
-                                      f"stock than open orders – shortfall {short['shortfall_kg'].sum()/1000:,.1f} t.", 3))
-
+            s.tables.append(("Open orders not covered by finished stock – plan production for these", short.head(40).round(0)))
+            s.insights.append(Insight("bad", "Planning", f"{len(short)} ordered items have less finished stock than open "
+                                      f"orders – shortfall {short['shortfall_kg'].sum()/1000:,.1f} t.", 3))
     if n_over:
-        cols = [c for c in ["po_number", "party", "po_date", "dispatch_date", "item_name", "kg", "packed_kg"] if c in o]
+        cols = ["po_number", "party", "po_date", "dispatch_date", "item_name", "kg", "packed_kg", "review_status"]
         od = o[o["overdue"]].copy()
         od["days_late"] = (today - od["dispatch_date"]).dt.days
-        s.tables.append(("Overdue order lines", od.sort_values("days_late", ascending=False)[cols + ["days_late"]].head(50)))
+        s.tables.append(("Overdue order lines", od.sort_values("days_late", ascending=False)[cols + ["days_late"]].head(100)))
         s.insights.append(Insight("bad", "Dispatch", f"{n_over} order lines ({o.loc[o['overdue'],'kg'].sum()/1000:,.1f} t) "
-                                  f"are past dispatch date and not fully packed.", 3))
-    if fill_rate >= 85:
-        s.insights.append(Insight("good", "Dispatch", f"Strong fulfilment – {fill_rate:.0f}% of ordered kg already packed.", 2))
+                                  f"are past dispatch date and not packed.", 3))
+    filled = o["packed_kg"].notna().mean() * 100
+    if filled < 10:
+        s.insights.append(Insight("warn", "Data", f"Packed quantity is entered on only {filled:.0f}% of order lines, so "
+                                  "'overdue' and 'packed' are not reliable yet. Enter Packed_qty (or a status like "
+                                  "'Dispatched' / 'Cancelled' in 'Status after review') for every line.", 2.5))
+    elif fill_rate >= 85:
+        s.insights.append(Insight("good", "Dispatch", f"Strong fulfilment – {fill_rate:.0f}% of ordered kg packed.", 2))
     elif fill_rate < 50:
         s.insights.append(Insight("bad", "Dispatch", f"Only {fill_rate:.0f}% of ordered kg has been packed.", 2.5))
-    if o["packed_kg"].isna().all():
-        s.insights.append(Insight("warn", "Data", "Packed_qty columns are blank – fulfilment cannot be tracked "
-                                  "until packing is entered against each order line.", 2))
     return s
 
 
-# =========================================================== 2. PRODUCTION
-def build_production(d, today) -> Section:
+# =========================================================== 2. SALES ANALYSIS
+def build_sales(c) -> Section:
+    s = Section("sales", "Sales Analysis", "Order_List – demand, customers, products and growth for the selected period")
+    today = c.today
+    o, prev, full = (order_lines(x["orders"].df, today) if not x["orders"].df.empty else pd.DataFrame()
+                     for x in (c.d, c.prev, c.full))
+    if o.empty:
+        s.insights.append(Insight("warn", "Sales", "No orders in the selected period."))
+        return s
+    fg = c.full["finished_goods"].df
+    # order value: rate on the order line, else Price per Unit from Finished_Goods
+    price = o["rate"]
+    if price.isna().all() and not fg.empty and fg["price"].notna().any():
+        price = o["item_code"].map(fg.drop_duplicates("code").set_index("code")["price"])
+    o["value"] = price * o["kg"]
+    has_value = o["value"].notna().mean() > .5
+
+    kg, pkg = o["kg"].sum(), prev["kg"].sum() if len(prev) else 0
+    pos, ppos = o["po_key"].nunique(), prev["po_key"].nunique() if len(prev) else 0
+    cust, pcust = o["party"].nunique(), prev["party"].nunique() if len(prev) else 0
+    first = full.groupby("party")["po_date"].min()
+    new_c = sorted(first[(first >= c.start) & (first <= c.end)].index) if c.start is not None else []
+    s.kpis = [("Ordered", fmt(kg / 1000, 1, " t"), _delta(kg, pkg)),
+              ("Purchase orders", fmt(pos), _delta(pos, ppos)),
+              ("Active customers", fmt(cust), _delta(cust, pcust)),
+              ("Avg PO size", fmt(kg / pos / 1000 if pos else np.nan, 2, " t"), ""),
+              ("New customers", fmt(len(new_c)), "first order in this period")]
+    if has_value:
+        s.kpis.insert(1, ("Order value", f"₹{o['value'].sum()/1e5:,.1f} L", "lakh, from rate × kg"))
+
+    # monthly trend over full history (context for the period)
+    m = full.groupby(full["po_date"].dt.to_period("M"))["kg"].sum()
+    if len(m):
+        m.index = m.index.to_timestamp()
+        in_range = [(c.start is None) or (c.start.to_period("M").to_timestamp() <= x <= c.end) for x in m.index]
+        f = go.Figure(go.Bar(x=m.index, y=m.values / 1000, marker_color=[BLUE if r else "#c5cfdd" for r in in_range]))
+        s.figures.append(("Monthly ordered tonnes – full history (selected period in dark blue)", _fig(f.update_layout(yaxis_title="t"))))
+
+    # customers
+    cu = o.groupby("party").agg(kg=("kg", "sum"), pos=("po_key", "nunique"), lines=("kg", "size"),
+                                last_order=("po_date", "max"))
+    if len(prev):
+        cu["prev_kg"] = prev.groupby("party")["kg"].sum()
+        cu["change_%"] = ((cu["kg"] / cu["prev_kg"] - 1) * 100).round(0)
+    cu["share_%"] = (cu["kg"] / kg * 100).round(1)
+    cu = cu.sort_values("kg", ascending=False)
+    cu["cum_%"] = cu["share_%"].cumsum().round(1)
+    s.tables.append(("Customer ranking", cu.assign(kg=cu["kg"].round(0), last_order=cu["last_order"].dt.date).reset_index()))
+    top = cu.head(12).iloc[::-1]
+    s.figures.append(("Top customers (tonnes)", _fig(go.Figure(go.Bar(y=top.index, x=top["kg"] / 1000, orientation="h",
+                                                                      marker_color=BLUE, text=top["share_%"].astype(str) + "%")), 380)))
+    n80 = int((cu["cum_%"] < 80).sum()) + 1
+    s.insights.append(Insight("warn" if n80 <= 3 else "info", "Sales",
+                              f"{n80} of {len(cu)} customers make up 80% of ordered tonnes"
+                              + (" – very concentrated, protect these accounts and widen the base." if n80 <= 3 else "."), 2 if n80 <= 3 else .5))
+    if cu["share_%"].iloc[0] > T["customer_concentration"]:
+        s.insights.append(Insight("warn", "Sales", f"{cu.index[0]} alone is {cu['share_%'].iloc[0]:.0f}% of ordered tonnes.", 2))
+
+    # growth vs previous period
+    if len(prev) and pkg:
+        g = _pct(kg, pkg)
+        s.insights.append(Insight("good" if g >= 5 else "bad" if g <= -10 else "info", "Sales",
+                                  f"Ordered tonnes {'up' if g >= 0 else 'down'} {abs(g):.0f}% vs the previous period "
+                                  f"({pkg/1000:,.1f} t → {kg/1000:,.1f} t).", 2.5 if abs(g) >= 10 else 1))
+        movers = cu.dropna(subset=["prev_kg"])
+        down = movers[movers["change_%"] <= -30].sort_values("prev_kg", ascending=False)
+        if len(down):
+            s.insights.append(Insight("bad", "Sales", "Customers buying much less than last period: "
+                                      + ", ".join(f"{i} ({v:+.0f}%)" for i, v in down["change_%"].head(4).items()) + ".", 2))
+        up = movers[movers["change_%"] >= 30].sort_values("kg", ascending=False)
+        if len(up):
+            s.insights.append(Insight("good", "Sales", "Growing customers: "
+                                      + ", ".join(f"{i} ({v:+.0f}%)" for i, v in up["change_%"].head(4).items()) + ".", 1.5))
+    if new_c:
+        s.insights.append(Insight("good", "Sales", f"{len(new_c)} new customer(s) this period: {', '.join(new_c[:5])}.", 2))
+
+    # customers gone quiet (regular buyers with no order for 30+ days)
+    last = full.groupby("party").agg(last=("po_date", "max"), pos=("po_key", "nunique"), kg=("kg", "sum"))
+    quiet = last[(last["pos"] >= 2) & (last["last"] < today - pd.Timedelta(days=30))].sort_values("kg", ascending=False)
+    if len(quiet):
+        quiet["days_since_order"] = (today - quiet["last"]).dt.days
+        s.tables.append(("Customers gone quiet – regular buyers with no order in 30+ days (call them)",
+                         quiet.assign(last=quiet["last"].dt.date, kg=quiet["kg"].round(0)).reset_index()))
+        s.insights.append(Insight("warn", "Sales", f"{len(quiet)} repeat customers have not ordered for 30+ days "
+                                  f"(e.g. {', '.join(quiet.index[:3])}).", 2))
+
+    # product mix
+    sz = o.groupby("size")["kg"].sum().sort_values().tail(15)
+    if len(sz):
+        s.figures.append(("Most ordered sizes (tonnes)", _fig(px.bar(x=sz.values / 1000, y=sz.index, orientation="h",
+                                                                     labels={"x": "t", "y": ""}), 420)))
+    th = o.groupby(o["thickness"].astype(str))["kg"].sum().reset_index()
+    if len(th):
+        s.figures.append(("Demand by thickness", _fig(px.pie(th, names="thickness", values="kg", hole=.5), 320)))
+    if o["grade"].notna().any():
+        gr = o.groupby(o["grade"].fillna("?"))["kg"].sum().reset_index()
+        s.figures.append(("Demand by grade", _fig(px.pie(gr, names="grade", values="kg", hole=.5), 320)))
+    if len(prev):
+        pm = pd.DataFrame({"now": o.groupby("size")["kg"].sum(), "prev": prev.groupby("size")["kg"].sum()}).fillna(0)
+        pm["change_kg"] = pm["now"] - pm["prev"]
+        pm = pm[(pm["now"] + pm["prev"]) > 0].sort_values("change_kg")
+        if len(pm) >= 2:
+            s.tables.append(("Product growth vs previous period (kg)", pm.round(0).reset_index().rename(columns={"index": "size"})))
+            if pm["change_kg"].iloc[-1] > 0:
+                s.insights.append(Insight("good", "Sales", f"Fastest-growing size: {pm.index[-1]} (+{pm['change_kg'].iloc[-1]/1000:,.1f} t).", 1))
+            if pm["change_kg"].iloc[0] < 0:
+                s.insights.append(Insight("warn", "Sales", f"Biggest drop: {pm.index[0]} ({pm['change_kg'].iloc[0]/1000:,.1f} t).", 1))
+
+    # geography + terms
+    if o["city"].notna().any():
+        ci = o.groupby(o["city"].str.upper().str.strip())["kg"].sum().sort_values().tail(12)
+        s.figures.append(("Demand by city (tonnes)", _fig(px.bar(x=ci.values / 1000, y=ci.index, orientation="h",
+                                                                 labels={"x": "t", "y": ""}), 340)))
+    if o["delivery_term"].notna().any():
+        dt = o.groupby("delivery_term")["kg"].sum().reset_index()
+        s.figures.append(("Delivery terms", _fig(px.pie(dt, names="delivery_term", values="kg", hole=.5), 300)))
+
+    # order -> packing lead time
+    lt = (o["packing_date"] - o["po_date"]).dt.days.dropna()
+    lt = lt[lt >= 0]
+    if len(lt) >= 5:
+        s.kpis.append(("Order → packing", fmt(lt.median(), 0, " days"), "median lead time"))
+    if not has_value:
+        s.insights.append(Insight("info", "Data", "Sales value (₹) is not shown because rates are blank. Fill 'Price per Unit' "
+                                  "in Finished_Goods or add a rate column to Order_List.", .8))
+    return s
+
+
+# =========================================================== 3. PRODUCTION
+def build_production(c) -> Section:
+    d, today = c.d, c.today
     s = Section("production", "Production (Tube Mills)", "Packing tab – output, speed and scrap per machine, shift and operator")
     p = d["production"].df.copy()
+    ds = d["production"]
     if p.empty:
-        s.insights.append(Insight("warn", "Production", "Production (Packing) sheet is empty or unreadable."))
+        s.insights.append(Insight("warn", "Production", "No production entries in the selected period (or the Packing sheet could not be read)."))
         return s
-    p["when"] = p.get("start_time", p.get("timestamp"))
-    if "timestamp" in p:
-        p["when"] = p["when"].fillna(p["timestamp"])
-    done = p[p.get("output_kg").notna()].copy() if "output_kg" in p else p.iloc[0:0]
-    done["scrap_kg"] = done.get("scrap_kg", 0).fillna(0)
-    open_jobs = p[p.get("stop_time").isna()] if "stop_time" in p else p.iloc[0:0]
+    p["when"] = p["start_time"].fillna(p["timestamp"])
+    note = ""
+    if p["output_kg"].isna().all():
+        # fallback: pcs × weight per piece from Finished_Goods
+        fg = c.full["finished_goods"].df
+        if p["pcs"].notna().any() and not fg.empty and fg["weight_per_piece"].notna().any():
+            w = fg.dropna(subset=["item_name"]).drop_duplicates("item_name").set_index("item_name")["weight_per_piece"]
+            p["output_kg"] = p["pcs"] * p["finished_item"].map(w)
+            note = " (estimated: pcs × weight/piece)"
+            s.insights.append(Insight("warn", "Data", "Output-kg column was not found in the Packing sheet, so output is "
+                                      "estimated from Pipe pcs × Weight per Piece. Map the real column on the Data Check page.", 2))
+        else:
+            s.insights.append(Insight("bad", "Data", "Output-kg column was not found in the Packing sheet. Open 'Data Check' "
+                                      "→ production and add the header under [columns.production] in Secrets.", 3))
+    done = p[p["output_kg"].notna()].copy()
+    done["scrap_kg"] = done["scrap_kg"].fillna(0)
+    done["hours"] = done["hours"].where(done["hours"] > 0)
+    open_jobs = p[p["stop_time"].isna() & p["output_kg"].isna()]
 
+    pp = c.prev["production"].df
+    prev_out = pp["output_kg"].sum() if len(pp) else 0
     out, scrap = done["output_kg"].sum(), done["scrap_kg"].sum()
-    hrs = done.loc[done["hours"] > 0, "hours"].sum() if "hours" in done else np.nan
+    hrs = done["hours"].sum()
     scrap_pct = scrap / (out + scrap) * 100 if out + scrap else np.nan
-    last30 = done[done["when"] >= today - pd.Timedelta(days=30)]["output_kg"].sum()
-    prev30 = done[(done["when"] < today - pd.Timedelta(days=30)) & (done["when"] >= today - pd.Timedelta(days=60))]["output_kg"].sum()
-    s.kpis = [("Output", fmt(out / 1000, 1, " t"), f"{len(done):,} completed runs"),
-              ("Last 30 days", fmt(last30 / 1000, 1, " t"),
-               f"{(last30/prev30-1)*100:+.0f}% vs previous 30d" if prev30 else ""),
+    days = max(done["when"].dt.normalize().nunique(), 1)
+    s.kpis = [("Output" + note, fmt(out / 1000, 1, " t"), _delta(out, prev_out) or f"{len(done):,} completed runs"),
+              ("Per working day", fmt(out / days / 1000, 2, " t"), f"{days} days with production"),
               ("Speed", fmt(out / hrs if hrs else np.nan, 0, " kg/h"), f"{fmt(hrs)} run hours"),
-              ("Scrap", fmt(scrap_pct, 2, "%"), f"{fmt(scrap/1000,1)} t scrap"),
-              ("Open jobs", fmt(len(open_jobs)), "no stop time entered")]
+              ("Scrap", fmt(scrap_pct, 2, "%"), f"{fmt(scrap/1000,2)} t scrap"),
+              ("Pipes", fmt(done["pcs"].sum()), "pcs produced"),
+              ("Open jobs", fmt(len(open_jobs)), "no stop time / output")]
+    if done.empty:
+        return s
 
-    daily = done.groupby(done["when"].dt.normalize())["output_kg"].sum().asfreq("D", fill_value=0)
+    daily = done.groupby(done["when"].dt.normalize())["output_kg"].sum()
     if len(daily):
+        daily = daily.asfreq("D", fill_value=0)
         f = go.Figure([go.Bar(x=daily.index, y=daily.values, name="Daily kg", marker_color="#b9c8de"),
-                       go.Scatter(x=daily.index, y=daily.rolling(7).mean(), name="7-day avg", line=dict(color=BLUE, width=3))])
+                       go.Scatter(x=daily.index, y=daily.rolling(7, min_periods=1).mean(), name="7-day avg",
+                                  line=dict(color=BLUE, width=3))])
         s.figures.append(("Daily production output (kg)", _fig(f)))
 
-    if "machine_key" in done:
-        m = done.groupby("machine_key").agg(output_kg=("output_kg", "sum"), hours=("hours", "sum"),
-                                            scrap_kg=("scrap_kg", "sum"), runs=("output_kg", "size"),
-                                            repairs=("repairs", "sum") if "repairs" in done else ("output_kg", "size"))
+    m = done.dropna(subset=["machine_key"]).groupby("machine_key").agg(
+        output_kg=("output_kg", "sum"), hours=("hours", "sum"), scrap_kg=("scrap_kg", "sum"),
+        runs=("output_kg", "size"), pcs=("pcs", "sum"), repairs=("repairs", "sum"))
+    if len(m):
         m["kg_per_hr"] = m["output_kg"] / m["hours"].replace(0, np.nan)
         m["scrap_pct"] = m["scrap_kg"] / (m["output_kg"] + m["scrap_kg"]) * 100
         m = m.sort_index(key=lambda x: x.str.extract(r"(\d+)")[0].astype(float).fillna(999))
-        colors = [BAD if v < m["kg_per_hr"].median() * .8 else GOOD if v > m["kg_per_hr"].median() * 1.1 else BLUE
-                  for v in m["kg_per_hr"].fillna(0)]
-        s.figures.append(("Speed by machine (kg per running hour)",
-                          _fig(go.Figure(go.Bar(x=m.index, y=m["kg_per_hr"], marker_color=colors)))))
+        s.figures.append(("Output by machine (tonnes)", _fig(go.Figure(go.Bar(x=m.index, y=m["output_kg"] / 1000, marker_color=BLUE)))))
+        med = m["kg_per_hr"].median()
+        if m["kg_per_hr"].notna().any():
+            colors = [BAD if v < med * .8 else GOOD if v > med * 1.1 else BLUE for v in m["kg_per_hr"].fillna(0)]
+            s.figures.append(("Speed by machine (kg per running hour)",
+                              _fig(go.Figure(go.Bar(x=m.index, y=m["kg_per_hr"], marker_color=colors)))))
+            best, worst = m["kg_per_hr"].idxmax(), m["kg_per_hr"].idxmin()
+            s.insights.append(Insight("good", "Production", f"{best} is the fastest mill at {m.loc[best,'kg_per_hr']:.0f} kg/h "
+                                      f"– use its settings/crew as the benchmark.", 1.5))
+            if m.loc[worst, "kg_per_hr"] < med * .8:
+                s.insights.append(Insight("bad", "Production", f"{worst} runs at only {m.loc[worst,'kg_per_hr']:.0f} kg/h "
+                                          f"({m.loc[worst,'kg_per_hr']/med*100:.0f}% of the median mill).", 2.5))
         sc = [BAD if v > T["scrap_pct_bad"] else GOOD for v in m["scrap_pct"].fillna(0)]
         f = go.Figure(go.Bar(x=m.index, y=m["scrap_pct"], marker_color=sc))
         f.add_hline(y=T["scrap_pct_bad"], line_dash="dash", line_color=BAD, annotation_text="limit")
         s.figures.append(("Scrap % by machine", _fig(f)))
         s.tables.append(("Machine scorecard", m.round(2).reset_index()))
-        best, worst = m["kg_per_hr"].idxmax(), m["kg_per_hr"].idxmin()
-        s.insights.append(Insight("good", "Production", f"{best} is the fastest mill at {m.loc[best,'kg_per_hr']:.0f} kg/h "
-                                  f"– use its settings/crew as the benchmark.", 1.5))
-        if m.loc[worst, "kg_per_hr"] < m["kg_per_hr"].median() * .8:
-            s.insights.append(Insight("bad", "Production", f"{worst} runs at only {m.loc[worst,'kg_per_hr']:.0f} kg/h "
-                                      f"({m.loc[worst,'kg_per_hr']/m['kg_per_hr'].median()*100:.0f}% of the median mill).", 2.5))
         high = m[m["scrap_pct"] > T["scrap_pct_bad"]]
         if len(high):
             s.insights.append(Insight("bad", "Scrap", "High scrap on " + ", ".join(f"{i} ({v:.1f}%)" for i, v in high["scrap_pct"].items())
@@ -207,16 +367,20 @@ def build_production(d, today) -> Section:
     if not np.isnan(scrap_pct) and scrap_pct <= T["scrap_pct_bad"] / 1.5:
         s.insights.append(Insight("good", "Scrap", f"Plant-wide scrap is low at {scrap_pct:.2f}%.", 1.5))
 
-    if "shift" in done:
-        sh = done.groupby("shift").agg(output_kg=("output_kg", "sum"), hours=("hours", "sum"))
+    it = done.groupby("finished_item")["output_kg"].sum().sort_values().tail(15)
+    if len(it):
+        s.figures.append(("Most produced items (kg)", _fig(px.bar(x=it.values, y=it.index, orientation="h",
+                                                                  labels={"x": "kg", "y": ""}), 420)))
+    sh = done.dropna(subset=["shift"]).groupby("shift").agg(output_kg=("output_kg", "sum"), hours=("hours", "sum"))
+    if len(sh):
         sh["kg_per_hr"] = sh["output_kg"] / sh["hours"].replace(0, np.nan)
         s.figures.append(("Shift comparison (kg/h)", _fig(px.bar(sh.reset_index(), x="shift", y="kg_per_hr", text_auto=".0f"), 300)))
-        if len(sh) >= 2 and sh["kg_per_hr"].min() < sh["kg_per_hr"].max() * .85:
+        if len(sh) >= 2 and sh["kg_per_hr"].notna().all() and sh["kg_per_hr"].min() < sh["kg_per_hr"].max() * .85:
             s.insights.append(Insight("warn", "Production", f"Shift {sh['kg_per_hr'].idxmin()} is "
                                       f"{(1-sh['kg_per_hr'].min()/sh['kg_per_hr'].max())*100:.0f}% slower than shift {sh['kg_per_hr'].idxmax()}.", 1.5))
-    if "operator" in done:
-        op = done.groupby("operator").agg(runs=("output_kg", "size"), output_kg=("output_kg", "sum"),
-                                          hours=("hours", "sum"), scrap_kg=("scrap_kg", "sum"))
+    op = done.dropna(subset=["operator"]).groupby("operator").agg(
+        runs=("output_kg", "size"), output_kg=("output_kg", "sum"), hours=("hours", "sum"), scrap_kg=("scrap_kg", "sum"))
+    if len(op):
         op["kg_per_hr"] = op["output_kg"] / op["hours"].replace(0, np.nan)
         op["scrap_pct"] = op["scrap_kg"] / (op["output_kg"] + op["scrap_kg"]) * 100
         s.tables.append(("Operator performance", op.sort_values("output_kg", ascending=False).round(2).reset_index()))
@@ -225,15 +389,15 @@ def build_production(d, today) -> Section:
         oj = open_jobs.copy()
         oj["age_hours"] = ((today - oj["when"]).dt.total_seconds() / 3600).round(1)
         stale = oj[oj["age_hours"] > T["open_job_hours"]]
-        cols = [c for c in ["when", "machine_key", "coil_id", "finished_item", "operator", "age_hours"] if c in oj]
-        s.tables.append(("Jobs started but never closed (no stop time)", oj.sort_values("age_hours", ascending=False)[cols].head(40)))
+        s.tables.append(("Jobs started but never closed (no stop time / output)",
+                         oj.sort_values("age_hours", ascending=False)[["when", "machine_key", "coil_id", "finished_item", "operator", "age_hours"]].head(60)))
         if len(stale):
             s.insights.append(Insight("bad", "Data", f"{len(stale)} production jobs have been open more than "
                                       f"{T['open_job_hours']} h without stop time/output – output is under-reported.", 2))
     return s
 
 
-# =========================================================== 3. QUALITY
+# =========================================================== 4. QUALITY
 PASS_WORDS = {"pass", "ok", "okay", "yes"}
 FAIL_WORDS = {"fail", "not ok", "no", "reject"}
 
@@ -257,7 +421,8 @@ def _secs(x):
         return np.nan
 
 
-def build_quality(d, today) -> Section:
+def build_quality(ctx) -> Section:
+    d, today = ctx.d, ctx.today
     s = Section("quality", "Quality (QC on Tube Mill)", "Quality tab – which checks fail, on which thickness, coil supplier and machine")
     ds = d["quality"]
     q = ds.df.copy()
@@ -359,14 +524,16 @@ def _bearing_count(text) -> int:
     return int(m.group(1)) if m else 0
 
 
-def build_machines(d, today) -> Section:
+def build_machines(ctx) -> Section:
+    d, today = ctx.d, ctx.today
     s = Section("machines", "Machine Health & Maintenance", "Log of Machine, Preventive_Maintenance and PM_responses")
     log, pm, pr = d["machine_log"].df.copy(), d["pm"].df.copy(), d["pm_responses"].df.copy()
+    pm_all, pr_all = ctx.full["pm"].df.copy(), ctx.full["pm_responses"].df.copy()
     bd = log[log.get("status", pd.Series(dtype=str)).str.lower().str.contains("break", na=False)] if not log.empty else log
     pr_done = pr.get("done", pd.Series(dtype=str)).astype(str).str.contains("हाँ|yes|done|ha", case=False, na=False) if not pr.empty else pd.Series(dtype=bool)
 
     s.kpis = [("Breakdowns logged", fmt(len(bd)), f"{bd['machine_key'].nunique() if 'machine_key' in bd else 0} machines"),
-              ("Breakdowns (30d)", fmt((bd["timestamp"] >= today - pd.Timedelta(days=30)).sum() if "timestamp" in bd else np.nan), ""),
+              ("Breakdowns per week", fmt(len(bd) / max(ctx.days / 7, 1), 1), "in selected period"),
               ("PM jobs started", fmt(len(pm)), ""),
               ("Avg PM duration", fmt(pr.loc[pr_done, "days_taken"].mean() if "days_taken" in pr else np.nan, 2, " days"), "completed PMs")]
 
@@ -394,9 +561,11 @@ def build_machines(d, today) -> Section:
         mth = bd.groupby(bd["timestamp"].dt.to_period("M").astype(str)).size()
         s.figures.append(("Breakdowns per month", _fig(px.bar(x=mth.index, y=mth.values, labels={"x": "", "y": "breakdowns"}), 280)))
 
-    # PM status
-    if not pm.empty and "pm_id" in pm:
-        latest = pr.assign(is_done=pr_done).sort_values("timestamp").groupby("pm_id").tail(1) if "pm_id" in pr else pd.DataFrame()
+    # PM status – checked over full history so old unfinished PMs are never hidden by the date filter
+    pr_all_done = pr_all["done"].astype(str).str.contains("हाँ|yes|done|ha", case=False, na=False) if not pr_all.empty else pd.Series(dtype=bool)
+    if not pm_all.empty and pm_all["pm_id"].notna().any():
+        pm, pr, pr_done_full = pm_all, pr_all, pr_all_done
+        latest = pr.assign(is_done=pr_done_full).sort_values("timestamp").groupby("pm_id").tail(1) if "pm_id" in pr else pd.DataFrame()
         st = pm.merge(latest[["pm_id", "is_done", "days_taken"]] if len(latest) else pd.DataFrame(columns=["pm_id", "is_done", "days_taken"]),
                       on="pm_id", how="left")
         st["is_done"] = st["is_done"].astype("boolean").fillna(False)
@@ -437,9 +606,9 @@ def build_machines(d, today) -> Section:
         if len(bd) and "machine_key" in bd:
             card["breakdowns"] = bd.groupby("machine_key").size()
             card["last_breakdown"] = bd.groupby("machine_key")["timestamp"].max().dt.date
-        if "machine_key" in pm:
-            card["pm_jobs"] = pm.groupby("machine_key").size()
-            card["last_pm"] = pm.groupby("machine_key")[("start" if "start" in pm else "timestamp")].max().dt.date
+        if not pm_all.empty:
+            card["pm_jobs"] = d["pm"].df.groupby("machine_key").size()
+            card["last_pm"] = pm_all.groupby("machine_key")["start"].max().fillna(pm_all.groupby("machine_key")["timestamp"].max())
         if _has(prod, "machine_key", "output_kg"):
             g = prod.groupby("machine_key").agg(out=("output_kg", "sum"), h=("hours", "sum"))
             card["output_t"] = (g["out"] / 1000).round(1)
@@ -447,8 +616,10 @@ def build_machines(d, today) -> Section:
         card = card.fillna({"breakdowns": 0, "pm_jobs": 0})
         s.tables.insert(0, ("Machine health scorecard (breakdowns + PM + output)", card.reset_index(names="machine")))
         if "last_pm" in card and "breakdowns" in card:
-            cutoff = (today - pd.Timedelta(days=T["pm_lookback_days"])).date()
-            no_pm = card[(card["breakdowns"] > 0) & (card["last_pm"].isna() | (card["last_pm"].astype(object) < cutoff))]
+            cutoff = today - pd.Timedelta(days=T["pm_lookback_days"])
+            lp = pd.to_datetime(card["last_pm"])
+            no_pm = card[(card["breakdowns"] > 0) & (lp.isna() | (lp < cutoff))]
+            card["last_pm"] = lp.dt.date
             if len(no_pm):
                 s.insights.append(Insight("bad", "Maintenance", f"{', '.join(no_pm.index[:6])} had breakdowns but no PM in the last "
                                           f"{T['pm_lookback_days']} days.", 2))
@@ -456,10 +627,11 @@ def build_machines(d, today) -> Section:
 
 
 # =========================================================== 5. INVENTORY
-def build_inventory(d, today) -> Section:
+def build_inventory(ctx) -> Section:
+    d, today = ctx.d, ctx.today
     s = Section("inventory", "Inventory – Finished Goods & Consumables", "Finished_Goods, Consumable, Consumable_out")
     fg, c, co = d["finished_goods"].df.copy(), d["consumable"].df.copy(), d["consumable_out"].df.copy()
-    o = d["orders"].df
+    o = ctx.full["orders"].df  # stock is a snapshot, so movement is judged on all orders
 
     if not fg.empty and "current_stock" in fg:
         fg["current_stock"] = fg["current_stock"].fillna(0)
@@ -523,46 +695,52 @@ def build_inventory(d, today) -> Section:
 
 
 # =========================================================== 6. RAW MATERIAL
-def build_raw(d, today) -> Section:
+def build_raw(ctx) -> Section:
+    d, today = ctx.d, ctx.today
     s = Section("raw", "Raw Material (Coils)", "Item_Master_up – coil inward, suppliers and coil utilisation")
-    rm, p = d["raw_material"].df.copy(), d["production"].df
-    if rm.empty:
+    rm_all, p = ctx.full["raw_material"].df.copy(), ctx.full["production"].df
+    if rm_all.empty:
         s.insights.append(Insight("warn", "Raw material", "Item_Master_up is empty or unreadable."))
         return s
-    used = set(p["coil_id"].dropna()) if "coil_id" in p else set()
-    rm["used"] = rm["coil_id"].isin(used)
-    rm["age_days"] = (today - rm["timestamp"]).dt.days if "timestamp" in rm else np.nan
+    used = set(p["coil_id"].dropna())
+    rm_all["used"] = rm_all["coil_id"].isin(used)
+    rm_all["age_days"] = (today - rm_all["timestamp"]).dt.days
+    rm = rm_all[rm_all.index.isin(d["raw_material"].df.index)] if len(d["raw_material"].df) else rm_all.iloc[0:0]
+    stock = rm_all[~rm_all["used"]]
     wt = "net_wt" if "net_wt" in rm else None
-    s.kpis = [("Coils received", fmt(len(rm)), f"{fmt(rm[wt].sum()/1000,1)} t net" if wt else ""),
-              ("Coils used", fmt(rm["used"].sum()), f"{rm['used'].mean()*100:.0f}% of received"),
-              ("Unused coils", fmt((~rm["used"]).sum()), f"{fmt(rm.loc[~rm['used'], wt].sum()/1000,1)} t" if wt else ""),
-              ("Suppliers", fmt(rm["supplier"].nunique() if "supplier" in rm else np.nan), "")]
-    if "timestamp" in rm and wt:
+    s.kpis = [("Coils received", fmt(len(rm)), f"{fmt(rm[wt].sum()/1000,1)} t net in period"),
+              ("Suppliers", fmt(rm["supplier"].nunique()), "in period"),
+              ("Coils in stock", fmt(len(stock)), f"{fmt(stock[wt].sum()/1000,1)} t not yet used (all time)"),
+              ("Traceability", f"{rm_all['used'].mean()*100:.0f}%", "of coil IDs found in production")]
+    if rm.empty:
+        s.insights.append(Insight("info", "Raw material", "No coils received in the selected period.", .3))
+    if len(rm):
         m = rm.groupby([rm["timestamp"].dt.to_period("M").astype(str)] + (["supplier"] if "supplier" in rm else []))[wt].sum().reset_index()
         s.figures.append(("Coil inward per month (kg)", _fig(px.bar(m, x="timestamp", y=wt, color="supplier" if "supplier" in m else None,
                                                                     labels={"timestamp": "", wt: "kg"}))))
-    if "thickness" in rm and wt:
+    if len(rm):
         t = rm.groupby(rm["thickness"].astype(str))[wt].sum().reset_index()
         s.figures.append(("Inward by thickness (kg)", _fig(px.pie(t, names="thickness", values=wt, hole=.5), 300)))
-    old = rm[(~rm["used"]) & (rm["age_days"] > T["coil_aging_days"])]
+    old = stock[stock["age_days"] > T["coil_aging_days"]]
     if len(old):
         cols = [c for c in ["coil_id", "timestamp", "supplier", "batch", "grade", "thickness", "width", "net_wt", "age_days"] if c in old]
         s.tables.append((f"Coils in stock > {T['coil_aging_days']} days (not yet used in production)",
                          old.sort_values("age_days", ascending=False)[cols].head(50)))
         s.insights.append(Insight("warn", "Raw material", f"{len(old)} coils ({old[wt].sum()/1000:,.1f} t) received more than "
                                   f"{T['coil_aging_days']} days ago have never been used – blocked working capital.", 2))
-    if "supplier" in rm:
-        sh = rm["supplier"].replace({"-": "Unknown"}).value_counts(normalize=True)
+    if rm_all["supplier"].notna().any():
+        sh = rm_all["supplier"].replace({"-": "Unknown"}).value_counts(normalize=True)
         if "Unknown" in sh and sh["Unknown"] > .2:
             s.insights.append(Insight("warn", "Data", f"{sh['Unknown']*100:.0f}% of coils have no supplier name ('-'), "
                                       f"so supplier quality cannot be tracked for them.", 1.5))
-    if rm["used"].mean() > .8:
+    if rm_all["used"].mean() > .8:
         s.insights.append(Insight("good", "Raw material", "Coil traceability works – most received coil IDs appear in production.", 1))
     return s
 
 
 # =========================================================== 7. SALES MEETINGS
-def build_meetings(d, today) -> Section:
+def build_meetings(ctx) -> Section:
+    d, today = ctx.d, ctx.today
     s = Section("meetings", "Sales Meetings", "Daily_Meeting_Tracking_Sheet")
     m = d["meeting"].df
     if m.empty:
@@ -596,7 +774,8 @@ FREE_TEXT = {"remark", "remarks", "work", "action", "spares", "bearings", "roll_
              "item_name", "finished_item", "used_for", "supplier", "party", "out_by"}
 
 
-def build_data_quality(d, today) -> Section:
+def build_data_quality(ctx) -> Section:
+    d, today = ctx.full, ctx.today
     s = Section("data", "Data Health", "Is every sheet being filled, and filled correctly?")
     rows = []
     for k, ds in d.items():
@@ -636,15 +815,62 @@ def build_data_quality(d, today) -> Section:
     return s
 
 
-# =========================================================== EXECUTIVE SUMMARY
-def build_all(d: dict[str, Dataset]) -> tuple[list[Section], pd.Timestamp]:
+# =========================================================== DATE RANGE + EXECUTIVE SUMMARY
+@dataclass
+class Ctx:
+    d: dict            # datasets filtered to the selected period
+    full: dict         # all data
+    prev: dict         # the same-length period just before (for % change)
+    today: pd.Timestamp
+    start: pd.Timestamp | None
+    end: pd.Timestamp
+    days: float
+
+
+def _event_dates(key, df) -> pd.Series:
+    out = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+    for col in EVENT_DATE.get(key, []):
+        if col in df.columns:
+            out = out.fillna(pd.to_datetime(df[col], errors="coerce"))
+    return out
+
+
+def filter_period(d: dict, start, end) -> dict:
+    out = {}
+    for k, ds in d.items():
+        if k not in EVENT_DATE or ds.df.empty:
+            out[k] = ds
+            continue
+        dt = _event_dates(k, ds.df)
+        mask = dt <= end
+        if start is not None:
+            mask &= dt >= start
+        out[k] = replace(ds, df=ds.df[mask.fillna(False)])
+    return out
+
+
+def build_all(d: dict[str, Dataset], start=None, end=None) -> tuple[list[Section], pd.Timestamp]:
+    """start/end: pandas Timestamps (inclusive). start=None means all history."""
     today = _today(d)
-    builders = [build_orders, build_production, build_quality, build_machines, build_inventory,
+    end = pd.Timestamp(end).normalize() + pd.Timedelta(days=1) - pd.Timedelta(seconds=1) if end is not None else today
+    start = pd.Timestamp(start).normalize() if start is not None else None
+    if start is not None:
+        span = end - start
+        prev = filter_period(d, start - span - pd.Timedelta(seconds=1), start - pd.Timedelta(seconds=1))
+        days = span.total_seconds() / 86400
+    else:
+        prev = {k: replace(v, df=v.df.iloc[0:0]) if k in EVENT_DATE else v for k, v in d.items()}
+        firsts = [_event_dates(k, v.df).min() for k, v in d.items() if k in EVENT_DATE and len(v.df)]
+        firsts = [f for f in firsts if pd.notna(f)]
+        days = (end - min(firsts)).total_seconds() / 86400 if firsts else 30
+    ctx = Ctx(filter_period(d, start, end), d, prev, min(today, end), start, end, max(days, 1))
+
+    builders = [build_sales, build_orders, build_production, build_quality, build_machines, build_inventory,
                 build_raw, build_meetings, build_data_quality]
     sections = []
     for b in builders:
         try:
-            sections.append(b(d, today))
+            sections.append(b(ctx))
         except Exception as e:  # never let one section break the report
             sec = Section(b.__name__.replace("build_", ""), b.__name__.replace("build_", "").title())
             sec.insights.append(Insight("warn", "Report", f"Section failed: {type(e).__name__}: {e}"))
@@ -654,11 +880,14 @@ def build_all(d: dict[str, Dataset]) -> tuple[list[Section], pd.Timestamp]:
     bad = sorted([i for i in allins if i.level == "bad"], key=lambda i: -i.weight)
     warn = sorted([i for i in allins if i.level == "warn"], key=lambda i: -i.weight)
     good = sorted([i for i in allins if i.level == "good"], key=lambda i: -i.weight)
-    ov = Section("overview", "Executive Summary", f"Data up to {today:%d %b %Y}")
-    pick = {sec.key: sec for sec in sections}
-    for key, idx in [("production", 0), ("production", 3), ("orders", 2), ("orders", 3), ("quality", 1), ("machines", 1)]:
-        if key in pick and len(pick[key].kpis) > idx:
-            ov.kpis.append(pick[key].kpis[idx])
+    period = f"{start:%d %b %Y} – {end:%d %b %Y}" if start is not None else f"All data up to {end:%d %b %Y}"
+    ov = Section("overview", "Executive Summary", period)
+    pick = {sec.key: {k[0]: k for k in sec.kpis} for sec in sections}
+    for key, label in [("sales", "Ordered"), ("production", "Output"), ("production", "Scrap"),
+                       ("orders", "Overdue lines"), ("quality", "First-pass OK"), ("machines", "Breakdowns logged")]:
+        hit = next((v for k, v in pick.get(key, {}).items() if k.startswith(label)), None)
+        if hit:
+            ov.kpis.append(hit)
     ov.kpis.insert(0, ("Findings", f"{len(bad)} / {len(warn)} / {len(good)}", "problems / watch / wins"))
     ov.insights = bad + warn + good
-    return [ov] + sections, today
+    return [ov] + sections, ctx.today

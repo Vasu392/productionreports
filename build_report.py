@@ -8,8 +8,11 @@ import argparse
 import html
 import json
 import os
+import tomllib
 from datetime import datetime
 from pathlib import Path
+
+import pandas as pd
 
 from src.analysis import build_all
 from src.loader import load_all
@@ -87,25 +90,37 @@ def render(sections, today, mode, inline_js=False) -> str:
            ".forEach(g=>window.Plotly&&Plotly.Plots.resize(g)));</script>")
     return (f"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
             f"<title>Factory Performance Report</title><style>{CSS}</style>{js}</head><body>"
-            f"<header><h1>🏭 Factory Performance Report</h1><p>Data up to {today:%d %b %Y} · generated {stamp}"
+            f"<header><h1>🏭 Factory Performance Report</h1><p>{html.escape(sections[0].subtitle)} · generated {stamp}"
             f"{' · DEMO DATA' if mode == 'demo' else ''}</p></header><nav>{nav}</nav><main>{''.join(body)}</main></body></html>")
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", default=os.environ.get("REPORT_MODE", "demo"),
-                    choices=["service_account", "public", "demo"])
+    ap.add_argument("--mode", default=os.environ.get("REPORT_MODE", "auto"),
+                    choices=["auto", "service_account", "public", "demo"])
+    ap.add_argument("--days", type=int, default=int(os.environ.get("REPORT_DAYS", 30)),
+                    help="report period = last N days (0 = all history)")
     ap.add_argument("--out", default="site/index.html")
     ap.add_argument("--inline-js", action="store_true", help="embed plotly.js (works offline / as email attachment, ~4 MB)")
     a = ap.parse_args()
+
+    # STREAMLIT_SECRETS = the same TOML text you pasted into Streamlit Secrets (GitHub secret)
+    sec = tomllib.loads(os.environ.get("STREAMLIT_SECRETS", "") or "")
     creds = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
-    if a.mode == "service_account" and not creds:
-        raise SystemExit("Set GOOGLE_SERVICE_ACCOUNT_JSON to the service-account JSON text.")
-    dsets = load_all(a.mode, json.loads(creds) if creds else None)
-    sections, today = build_all(dsets)
+    creds = json.loads(creds) if creds else sec.get("gcp_service_account")
+    mode = a.mode
+    if mode == "auto":
+        mode = "service_account" if creds else "public"
+    if mode == "service_account" and not creds:
+        raise SystemExit("No service-account credentials found.")
+
+    dsets = load_all(mode, creds, sec.get("sheets"), sec.get("columns"), sec.get("gids"))
+    end = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None).normalize()
+    start = end - pd.Timedelta(days=a.days - 1) if a.days > 0 else None
+    sections, today = build_all(dsets, start, end)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render(sections, today, a.mode, a.inline_js), encoding="utf-8")
+    out.write_text(render(sections, today, mode, a.inline_js), encoding="utf-8")
     print(f"Report written to {out} ({out.stat().st_size/1024:,.0f} KB)")
 
 

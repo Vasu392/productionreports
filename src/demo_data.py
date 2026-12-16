@@ -35,6 +35,8 @@ PARTIES = ["MORADABAD METALS", "DELHI STEEL HOUSE", "KANPUR PIPES", "AGRA TRADER
 
 
 def make_demo() -> dict[str, pd.DataFrame]:
+    global RNG
+    RNG = np.random.default_rng(7)  # same data on every call
     # ---------- finished goods master
     fg = []
     code = 1

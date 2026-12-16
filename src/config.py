@@ -53,6 +53,36 @@ SPREADSHEETS = {
     },
 }
 
+# Tab IDs (the number after gid= in the URL when that tab is open). Used in public-link mode
+# because Google's plain CSV export is more reliable than export-by-name. Unknown -> None.
+TAB_GIDS = {
+    "orders": 486598745,
+    "finished_goods": 0,
+    "consumable": 1671802214,
+    "consumable_out": 72071909,
+    "quality": 0,
+    "production": 1692632248,
+    "raw_material": 1204932647,
+    "machine_log": 0,
+    "meeting": 0,
+    "pm": None,
+    "pm_responses": None,
+}
+
+# Which date column each activity sheet is filtered on by the date-range picker.
+# Master sheets (finished_goods, consumable) are snapshots and are never filtered.
+EVENT_DATE = {
+    "orders": ["po_date", "timestamp"],
+    "production": ["start_time", "timestamp"],
+    "quality": ["timestamp", "date"],
+    "consumable_out": ["timestamp"],
+    "raw_material": ["timestamp"],
+    "machine_log": ["timestamp"],
+    "pm": ["start", "timestamp"],
+    "pm_responses": ["timestamp"],
+    "meeting": ["timestamp"],
+}
+
 # dataset key -> (spreadsheet key, worksheet/tab name, column map)
 DATASETS = {
     "orders": ("orders", "Order_List", {
@@ -68,6 +98,7 @@ DATASETS = {
         "thickness": ["thickness"],
         "item_name": ["item_name"],
         "order_qty": ["order_qty"],
+        "rate": ["rate", "price", "unit_price"],
         "unit": ["ordered in unit", "ordered_in_unit", "unit"],
         "qty_kg": ["qty (kg)", "qty_kg", "qtykg"],
         "city": ["city"],
@@ -146,7 +177,7 @@ DATASETS = {
         "finished_item": ["select_finished", "finished"],
         "stop_time": ["stoptime", "stop_time", "stop"],
         "hours": ["consumed_tim", "consumed_time"],
-        "output_kg": ["enter_out", "output"],
+        "output_kg": ["enter_output", "enter_out", "enter_o", "output", "out_put", "production_qty", "prod_qty"],
         "pcs": ["pipe_qty"],
         "scrap_length": ["total_scrap_len", "total_sort_len", "scrap_len"],
         "scrap_kg": ["total_scrap", "scrap"],
